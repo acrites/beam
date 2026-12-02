@@ -64,7 +64,6 @@ import org.apache.beam.sdk.transforms.Materializations;
 import org.apache.beam.sdk.transforms.windowing.BoundedWindow;
 import org.apache.beam.sdk.transforms.windowing.TimestampCombiner;
 import org.apache.beam.sdk.transforms.windowing.WindowMappingFn;
-import org.apache.beam.sdk.util.ByteStringOutputStream;
 import org.apache.beam.sdk.util.CombineFnUtil;
 import org.apache.beam.sdk.util.Weighted;
 import org.apache.beam.sdk.util.common.ElementByteSizeObservableIterable;
@@ -244,7 +243,8 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
 
   private final PipelineOptions pipelineOptions;
   private final Set<String> runnerCapabilities;
-  private final Map<StateKey, Object> stateKeyObjectCache;
+  private final Map<ImmutableSideInputCacheKey, Object> sideInputObjectCache;
+  private final MutableSideInputLookupKey sideInputLookupKey;
   private final Map<ImmutableBundleUserStateKey, Object> userStateObjectCache;
   private final MutableBundleUserStateLookupKey userStateLookupKey;
   private final Map<TupleTag<?>, SideInputSpec> sideInputSpecMap;
@@ -277,7 +277,8 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
       Coder<BoundedWindow> windowCoder) {
     this.pipelineOptions = pipelineOptions;
     this.runnerCapabilities = runnerCapabilities;
-    this.stateKeyObjectCache = Maps.newHashMap();
+    this.sideInputObjectCache = Maps.newHashMap();
+    this.sideInputLookupKey = new MutableSideInputLookupKey();
     this.userStateObjectCache = Maps.newHashMap();
     this.userStateLookupKey = new MutableBundleUserStateLookupKey();
     this.sideInputSpecMap = sideInputSpecMap;
@@ -310,41 +311,119 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
     SideInputSpec sideInputSpec = sideInputSpecMap.get(tag);
     checkArgument(sideInputSpec != null, "Attempting to access unknown side input %s.", view);
 
-    ByteStringOutputStream encodedWindowOut = new ByteStringOutputStream();
-    try {
-      sideInputSpec
-          .getWindowCoder()
-          .encode(sideInputSpec.getWindowMappingFn().getSideInputWindow(window), encodedWindowOut);
-    } catch (IOException e) {
-      throw new IllegalStateException(e);
+    String accessPattern = sideInputSpec.getAccessPattern();
+    if (Materializations.MULTIMAP_MATERIALIZATION_URN.equals(accessPattern)) {
+      checkState(
+          sideInputSpec.getCoder() instanceof KvCoder,
+          "Expected %s but received %s.",
+          KvCoder.class,
+          sideInputSpec.getCoder().getClass());
+    } else if (!Materializations.ITERABLE_MATERIALIZATION_URN.equals(accessPattern)) {
+      throw new IllegalStateException(
+          String.format(
+              "This SDK is only capable of dealing with %s materializations "
+                  + "but was asked to handle %s for PCollectionView with tag %s.",
+              ImmutableList.of(
+                  Materializations.ITERABLE_MATERIALIZATION_URN,
+                  Materializations.MULTIMAP_MATERIALIZATION_URN),
+              accessPattern,
+              tag));
     }
-    ByteString encodedWindow = encodedWindowOut.toByteString();
-    // IDEA: If this StateKey shows up on caching profiles, create a custom object that is cheap to
-    // weigh and compare similar to the other statekey types in this file.
-    StateKey.Builder cacheKeyBuilder = StateKey.newBuilder();
 
-    switch (sideInputSpec.getAccessPattern()) {
+    BoundedWindow sideInputWindow = sideInputSpec.getWindowMappingFn().getSideInputWindow(window);
+    Coder<BoundedWindow> sideInputWindowCoder = sideInputSpec.getWindowCoder();
+    Object windowLookupKey;
+    @Nullable ByteString preEncodedWindow;
+    if (sideInputWindowCoder.consistentWithEquals()) {
+      windowLookupKey = sideInputWindow;
+      preEncodedWindow = null;
+    } else {
+      preEncodedWindow =
+          encodingBuffer.encode(out -> sideInputWindowCoder.encode(sideInputWindow, out));
+      windowLookupKey = preEncodedWindow;
+    }
+
+    String sideInputId = tag.getId();
+    if (!sideInputObjectCache.isEmpty()) {
+      sideInputLookupKey.set(sideInputId, windowLookupKey);
+      @Nullable Object cached = sideInputObjectCache.get(sideInputLookupKey);
+      if (cached != null) {
+        return (T) cached;
+      }
+    }
+
+    ByteString encodedWindow =
+        preEncodedWindow != null
+            ? preEncodedWindow
+            : encodingBuffer.encode(out -> sideInputWindowCoder.encode(sideInputWindow, out));
+    StateKey stateKey = createSideInputStateKey(accessPattern, sideInputId, encodedWindow);
+    @Nullable Object value = createSideInputView(sideInputSpec, tag, stateKey);
+    if (value != null) {
+      sideInputObjectCache.put(new ImmutableSideInputCacheKey(sideInputId, windowLookupKey), value);
+    }
+    return (T) value;
+  }
+
+  private StateKey createSideInputStateKey(
+      String accessPattern, String sideInputId, ByteString encodedWindow) {
+    StateKey.Builder cacheKeyBuilder = StateKey.newBuilder();
+    switch (accessPattern) {
       case Materializations.ITERABLE_MATERIALIZATION_URN:
         cacheKeyBuilder
             .getIterableSideInputBuilder()
             .setTransformId(ptransformId)
-            .setSideInputId(tag.getId())
+            .setSideInputId(sideInputId)
             .setWindow(encodedWindow);
         break;
-
       case Materializations.MULTIMAP_MATERIALIZATION_URN:
-        checkState(
-            sideInputSpec.getCoder() instanceof KvCoder,
-            "Expected %s but received %s.",
-            KvCoder.class,
-            sideInputSpec.getCoder().getClass());
         cacheKeyBuilder
             .getMultimapKeysSideInputBuilder()
             .setTransformId(ptransformId)
-            .setSideInputId(tag.getId())
+            .setSideInputId(sideInputId)
             .setWindow(encodedWindow);
         break;
+      default:
+        throw new IllegalStateException(
+            String.format(
+                "This SDK is only capable of dealing with %s materializations "
+                    + "but was asked to handle %s for PCollectionView with id %s.",
+                ImmutableList.of(
+                    Materializations.ITERABLE_MATERIALIZATION_URN,
+                    Materializations.MULTIMAP_MATERIALIZATION_URN),
+                accessPattern,
+                sideInputId));
+    }
+    return cacheKeyBuilder.build();
+  }
 
+  private Object createSideInputView(
+      SideInputSpec sideInputSpec, TupleTag<?> tag, StateKey stateKey) {
+    switch (sideInputSpec.getAccessPattern()) {
+      case Materializations.ITERABLE_MATERIALIZATION_URN:
+        return sideInputSpec
+            .getViewFn()
+            .apply(
+                new IterableSideInput<>(
+                    getCacheForSideInput(stateKey),
+                    beamFnStateClient,
+                    processBundleInstructionId.get(),
+                    stateKey,
+                    sideInputSpec.getCoder()));
+      case Materializations.MULTIMAP_MATERIALIZATION_URN:
+        return sideInputSpec
+            .getViewFn()
+            .apply(
+                new MultimapSideInput<>(
+                    getCacheForSideInput(stateKey),
+                    beamFnStateClient,
+                    processBundleInstructionId.get(),
+                    stateKey,
+                    ((KvCoder) sideInputSpec.getCoder()).getKeyCoder(),
+                    ((KvCoder) sideInputSpec.getCoder()).getValueCoder(),
+                    runnerCapabilities.contains(
+                        BeamUrns.getUrn(
+                            RunnerApi.StandardRunnerProtocols.Enum
+                                .MULTIMAP_KEYS_VALUES_SIDE_INPUT))));
       default:
         throw new IllegalStateException(
             String.format(
@@ -356,48 +435,6 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
                 sideInputSpec.getAccessPattern(),
                 tag));
     }
-    return (T)
-        stateKeyObjectCache.computeIfAbsent(
-            cacheKeyBuilder.build(),
-            key -> {
-              switch (sideInputSpec.getAccessPattern()) {
-                case Materializations.ITERABLE_MATERIALIZATION_URN:
-                  return sideInputSpec
-                      .getViewFn()
-                      .apply(
-                          new IterableSideInput<>(
-                              getCacheForSideInput(key),
-                              beamFnStateClient,
-                              processBundleInstructionId.get(),
-                              key,
-                              sideInputSpec.getCoder()));
-                case Materializations.MULTIMAP_MATERIALIZATION_URN:
-                  return sideInputSpec
-                      .getViewFn()
-                      .apply(
-                          new MultimapSideInput<>(
-                              getCacheForSideInput(key),
-                              beamFnStateClient,
-                              processBundleInstructionId.get(),
-                              key,
-                              ((KvCoder) sideInputSpec.getCoder()).getKeyCoder(),
-                              ((KvCoder) sideInputSpec.getCoder()).getValueCoder(),
-                              runnerCapabilities.contains(
-                                  BeamUrns.getUrn(
-                                      RunnerApi.StandardRunnerProtocols.Enum
-                                          .MULTIMAP_KEYS_VALUES_SIDE_INPUT))));
-                default:
-                  throw new IllegalStateException(
-                      String.format(
-                          "This SDK is only capable of dealing with %s materializations "
-                              + "but was asked to handle %s for PCollectionView with tag %s.",
-                          ImmutableList.of(
-                              Materializations.ITERABLE_MATERIALIZATION_URN,
-                              Materializations.MULTIMAP_MATERIALIZATION_URN),
-                          sideInputSpec.getAccessPattern(),
-                          tag));
-              }
-            });
   }
 
   @Override
@@ -1198,6 +1235,60 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
     return rval;
   }
 
+  // Bundle-local side input cache key hierarchy; Map<ImmutableSideInputCacheKey, Object> forbids
+  // accidentally inserting MutableSideInputLookupKey at compile time while preserving symmetric
+  // equals/hashCode for HashMap.get(lookupKey).
+  private abstract static class SideInputCacheKey {
+    @Nullable String sideInputId;
+    @Nullable Object windowKey;
+    int hash;
+
+    static int computeHash(String sideInputId, @Nullable Object windowKey) {
+      return 31 * sideInputId.hashCode() + Objects.hashCode(windowKey);
+    }
+
+    @Override
+    public final int hashCode() {
+      return hash;
+    }
+
+    @Override
+    public final boolean equals(@Nullable Object o) {
+      if (this == o) {
+        return true;
+      }
+      if (!(o instanceof SideInputCacheKey)) {
+        return false;
+      }
+      SideInputCacheKey other = (SideInputCacheKey) o;
+      return hash == other.hash
+          && Objects.equals(sideInputId, other.sideInputId)
+          && Objects.equals(windowKey, other.windowKey);
+    }
+  }
+
+  private static final class ImmutableSideInputCacheKey extends SideInputCacheKey {
+    ImmutableSideInputCacheKey(String sideInputId, @Nullable Object windowKey) {
+      this.sideInputId = sideInputId;
+      this.windowKey = windowKey;
+      this.hash = computeHash(sideInputId, windowKey);
+    }
+  }
+
+  private static final class MutableSideInputLookupKey extends SideInputCacheKey {
+    void set(String sideInputId, @Nullable Object windowKey) {
+      this.sideInputId = sideInputId;
+      this.windowKey = windowKey;
+      this.hash = computeHash(sideInputId, windowKey);
+    }
+
+    void reset() {
+      this.sideInputId = null;
+      this.windowKey = null;
+      this.hash = 0;
+    }
+  }
+
   // Bundle-local user state key hierarchy; decoupled from processWideCache keys so ptransformId
   // is not hashed/compared per element and Map<ImmutableBundleUserStateKey, Object> rejects mutable
   // lookup keys at compile time.
@@ -1424,8 +1515,9 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
       throw new IllegalStateException(e);
     } finally {
       stateFinalizers.clear();
-      stateKeyObjectCache.clear();
+      sideInputObjectCache.clear();
       userStateObjectCache.clear();
+      sideInputLookupKey.reset();
       userStateLookupKey.reset();
       if (encodedCurrentKeySupplier != null) {
         encodedCurrentKeySupplier.reset();

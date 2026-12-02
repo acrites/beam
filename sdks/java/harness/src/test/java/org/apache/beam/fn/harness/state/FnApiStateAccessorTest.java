@@ -21,7 +21,9 @@ import static java.util.Arrays.asList;
 import static java.util.Collections.singletonList;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.containsInAnyOrder;
+import static org.hamcrest.Matchers.containsString;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotSame;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
@@ -1066,6 +1068,45 @@ public class FnApiStateAccessorTest {
   }
 
   @Test
+  public void testUnkeyedContextAllowsSideInputAndRejectsUserState() throws Exception {
+    SideInputFixture<GlobalWindow> sideInput =
+        createSingletonSideInputFixture(null, GlobalWindow.Coder.INSTANCE);
+
+    ByteString encodedGlobalWindow =
+        encodeValue(GlobalWindow.Coder.INSTANCE, GlobalWindow.INSTANCE);
+    FakeBeamFnStateClient fakeClient =
+        new FakeBeamFnStateClient(
+            StringUtf8Coder.of(),
+            ImmutableMap.of(
+                sideInput.stateKey(encodedGlobalWindow), singletonList("side-input-value")));
+
+    AtomicReference<Void> currentKey = new AtomicReference<>(null);
+    AtomicReference<BoundedWindow> currentWindow = new AtomicReference<>(GlobalWindow.INSTANCE);
+    FnApiStateAccessor<Void> accessor =
+        createAccessor(
+            null,
+            GlobalWindow.Coder.INSTANCE,
+            fakeClient,
+            new AtomicReference<>("bundle-1"),
+            new AtomicReference<>(Collections.emptyList()),
+            Caches.noop(),
+            Caches.noop(),
+            ImmutableMap.of(sideInput.view.getTagInternal(), sideInput.spec),
+            currentKey,
+            currentWindow);
+
+    assertEquals("side-input-value", accessor.get(sideInput.view, GlobalWindow.INSTANCE));
+
+    IllegalStateException ex =
+        assertThrows(
+            IllegalStateException.class,
+            () ->
+                accessor.bindValue(
+                    "v", StateSpecs.value(StringUtf8Coder.of()), StringUtf8Coder.of()));
+    assertThat(ex.getMessage(), containsString("no key coder available"));
+  }
+
+  @Test
   public void testBundleCacheFallbackUsesWeightedUserStateCacheKeys() {
     FakeBeamFnStateClient fakeClient = new FakeBeamFnStateClient(Collections.emptyMap());
     StateSpec<BagState<String>> bagSpec = StateSpecs.bag(StringUtf8Coder.of());
@@ -1735,6 +1776,96 @@ public class FnApiStateAccessorTest {
 
     supplier.reset();
     assertEquals(0, supplier.getL2CacheSize());
+  }
+
+  @Test
+  public void testSideInputWindowCachingAndLargeBundleReset() throws Exception {
+    CountingCoder<IntervalWindow> countingWindowCoder =
+        new CountingCoder<>(IntervalWindow.getCoder(), true);
+    SideInputFixture<IntervalWindow> sideInput =
+        createSingletonSideInputFixture(FixedWindows.of(Duration.millis(50)), countingWindowCoder);
+
+    ByteString w1 = encodeValue(IntervalWindow.getCoder(), intervalWindow(50, 100));
+    ByteString w2 = encodeValue(IntervalWindow.getCoder(), intervalWindow(100, 150));
+    FakeBeamFnStateClient fakeClient =
+        new FakeBeamFnStateClient(
+            StringUtf8Coder.of(),
+            ImmutableMap.of(
+                sideInput.stateKey(w1), singletonList("val-50"),
+                sideInput.stateKey(w2), singletonList("val-100")),
+            64);
+
+    AtomicReference<String> instructionId = new AtomicReference<>("bundle-1");
+    AtomicReference<String> currentKey = new AtomicReference<>("k");
+    AtomicReference<BoundedWindow> currentWindow = new AtomicReference<>(intervalWindow(50, 100));
+    FnApiStateAccessor<String> accessor =
+        createAccessor(
+            StringUtf8Coder.of(),
+            IntervalWindow.getCoder(),
+            fakeClient,
+            instructionId,
+            new AtomicReference<>(Collections.emptyList()),
+            Caches.noop(),
+            Caches.noop(),
+            ImmutableMap.of(sideInput.view.getTagInternal(), sideInput.spec),
+            currentKey,
+            currentWindow);
+
+    assertEquals("val-50", accessor.get(sideInput.view, intervalWindow(50, 100)));
+    assertEquals("val-50", accessor.get(sideInput.view, intervalWindow(50, 100)));
+    assertEquals("val-100", accessor.get(sideInput.view, intervalWindow(100, 150)));
+    assertEquals("val-100", accessor.get(sideInput.view, intervalWindow(100, 150)));
+    assertEquals("val-50", accessor.get(sideInput.view, intervalWindow(50, 100)));
+    assertEquals(2, countingWindowCoder.encodeCount.get());
+    assertEquals(2, fakeClient.getCallCount());
+
+    // Verify large bundle (> 64 entries) resets maps cleanly without leaking across bundles
+    StateSpec<ValueState<String>> spec = StateSpecs.value(StringUtf8Coder.of());
+    ValueState<String> firstKeyState = null;
+    for (int i = 0; i < 100; i++) {
+      currentKey.set("key-" + i);
+      ValueState<String> s = accessor.bindValue("v", spec, StringUtf8Coder.of());
+      if (i == 0) {
+        firstKeyState = s;
+      }
+      s.write("val-" + i);
+    }
+    accessor.finalizeState();
+
+    instructionId.set("bundle-2");
+    currentKey.set("key-0");
+    ValueState<String> nextBundleFirstState = accessor.bindValue("v", spec, StringUtf8Coder.of());
+    assertNotSame(firstKeyState, nextBundleFirstState);
+    assertEquals("val-0", nextBundleFirstState.read());
+
+    // Non-consistentWithEquals side-input window coder also avoids duplicate StateGetRequests
+    CountingCoder<IntervalWindow> nonConsistentWindowCoder =
+        new CountingCoder<>(IntervalWindow.getCoder(), false);
+    SideInputFixture<IntervalWindow> nonConsistentSideInput =
+        createSingletonSideInputFixture(
+            FixedWindows.of(Duration.millis(50)), nonConsistentWindowCoder);
+    FakeBeamFnStateClient ncClient =
+        new FakeBeamFnStateClient(
+            StringUtf8Coder.of(),
+            ImmutableMap.of(nonConsistentSideInput.stateKey(w1), singletonList("nc-50")));
+    FnApiStateAccessor<String> ncAccessor =
+        createAccessor(
+            StringUtf8Coder.of(),
+            IntervalWindow.getCoder(),
+            ncClient,
+            new AtomicReference<>("bundle-nc"),
+            new AtomicReference<>(Collections.emptyList()),
+            Caches.noop(),
+            Caches.noop(),
+            ImmutableMap.of(
+                nonConsistentSideInput.view.getTagInternal(), nonConsistentSideInput.spec),
+            new AtomicReference<>("k"),
+            new AtomicReference<>(intervalWindow(50, 100)));
+
+    assertEquals("nc-50", ncAccessor.get(nonConsistentSideInput.view, intervalWindow(50, 100)));
+    assertEquals("nc-50", ncAccessor.get(nonConsistentSideInput.view, intervalWindow(50, 100)));
+    assertEquals(1, ncClient.getCallCount());
+    assertFalse(nonConsistentWindowCoder.consistentWithEquals());
   }
 
   private StateKey multimapKeysStateKey() throws IOException {
