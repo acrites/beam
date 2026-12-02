@@ -64,6 +64,7 @@ import org.apache.beam.sdk.coders.StructuredCoder;
 import org.apache.beam.sdk.coders.VoidCoder;
 import org.apache.beam.sdk.options.PipelineOptionsFactory;
 import org.apache.beam.sdk.state.BagState;
+import org.apache.beam.sdk.state.CombiningState;
 import org.apache.beam.sdk.state.MapState;
 import org.apache.beam.sdk.state.MultimapState;
 import org.apache.beam.sdk.state.OrderedListState;
@@ -71,9 +72,13 @@ import org.apache.beam.sdk.state.SetState;
 import org.apache.beam.sdk.state.StateSpec;
 import org.apache.beam.sdk.state.StateSpecs;
 import org.apache.beam.sdk.state.ValueState;
+import org.apache.beam.sdk.transforms.Combine.CombineFn;
+import org.apache.beam.sdk.transforms.CombineWithContext;
+import org.apache.beam.sdk.transforms.CombineWithContext.CombineFnWithContext;
 import org.apache.beam.sdk.transforms.Create;
 import org.apache.beam.sdk.transforms.Materializations;
 import org.apache.beam.sdk.transforms.windowing.BoundedWindow;
+import org.apache.beam.sdk.transforms.windowing.FixedWindows;
 import org.apache.beam.sdk.transforms.windowing.GlobalWindow;
 import org.apache.beam.sdk.transforms.windowing.IntervalWindow;
 import org.apache.beam.sdk.transforms.windowing.Window;
@@ -92,7 +97,9 @@ import org.apache.beam.sdk.values.TupleTag;
 import org.apache.beam.sdk.values.TypeDescriptors;
 import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.ByteString;
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.ImmutableMap;
+import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Iterables;
 import org.checkerframework.checker.nullness.qual.Nullable;
+import org.joda.time.Duration;
 import org.joda.time.Instant;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -106,6 +113,32 @@ public class FnApiStateAccessorTest {
   private static final String CURRENT_KEY = "key";
   private static final Coder<BoundedWindow> WINDOW_CODER =
       DelegateCoder.of(GlobalWindow.Coder.INSTANCE, w -> GlobalWindow.INSTANCE, w -> w);
+
+  private static class ConcatCombineFn extends CombineFn<String, String, String> {
+    @Override
+    public String createAccumulator() {
+      return "";
+    }
+
+    @Override
+    public String addInput(String accumulator, String input) {
+      return accumulator + input;
+    }
+
+    @Override
+    public String mergeAccumulators(Iterable<String> accumulators) {
+      StringBuilder builder = new StringBuilder();
+      for (String acc : accumulators) {
+        builder.append(acc);
+      }
+      return builder.toString();
+    }
+
+    @Override
+    public String extractOutput(String accumulator) {
+      return accumulator;
+    }
+  }
 
   private static class CountingCoder<T> extends StructuredCoder<T> {
     private final Coder<T> delegate;
@@ -520,6 +553,228 @@ public class FnApiStateAccessorTest {
   }
 
   @Test
+  public void testByteArrayKeyAndIntervalWindowStructuralReuseAcrossAllStateTypes()
+      throws Exception {
+    FakeBeamFnStateClient fakeClient = new FakeBeamFnStateClient(Collections.emptyMap());
+    AtomicReference<String> instructionId = new AtomicReference<>("bundle-1");
+    AtomicReference<List<CacheToken>> cacheTokens = new AtomicReference<>(Collections.emptyList());
+    AtomicReference<byte[]> currentKey = new AtomicReference<>();
+    AtomicReference<BoundedWindow> currentWindow = new AtomicReference<>();
+
+    FnApiStateAccessor<byte[]> accessor =
+        createAccessor(
+            ByteArrayCoder.of(),
+            IntervalWindow.getCoder(),
+            fakeClient,
+            instructionId,
+            cacheTokens,
+            Caches.noop(),
+            Caches.noop(),
+            Collections.emptyMap(),
+            currentKey,
+            currentWindow);
+
+    StateSpec<ValueState<String>> valueSpec = StateSpecs.value(StringUtf8Coder.of());
+    StateSpec<BagState<String>> bagSpec = StateSpecs.bag(StringUtf8Coder.of());
+    StateSpec<SetState<String>> setSpec = StateSpecs.set(StringUtf8Coder.of());
+    StateSpec<MapState<String, String>> mapSpec =
+        StateSpecs.map(StringUtf8Coder.of(), StringUtf8Coder.of());
+    StateSpec<MultimapState<String, String>> multimapSpec =
+        StateSpecs.multimap(StringUtf8Coder.of(), StringUtf8Coder.of());
+    StateSpec<OrderedListState<String>> orderedListSpec =
+        StateSpecs.orderedList(StringUtf8Coder.of());
+    StateSpec<CombiningState<String, String, String>> combiningSpec =
+        StateSpecs.combining(StringUtf8Coder.of(), new ConcatCombineFn());
+
+    // First element in (k1, w1)
+    currentKey.set(utf8("key-1"));
+    currentWindow.set(intervalWindow(0, 1000));
+
+    ValueState<String> v1 = accessor.bindValue("val", valueSpec, StringUtf8Coder.of());
+    BagState<String> b1 = accessor.bindBag("bag", bagSpec, StringUtf8Coder.of());
+    SetState<String> s1 = accessor.bindSet("set", setSpec, StringUtf8Coder.of());
+    MapState<String, String> m1 =
+        accessor.bindMap("map", mapSpec, StringUtf8Coder.of(), StringUtf8Coder.of());
+    MultimapState<String, String> mm1 =
+        accessor.bindMultimap("mmap", multimapSpec, StringUtf8Coder.of(), StringUtf8Coder.of());
+    OrderedListState<String> ol1 =
+        accessor.bindOrderedList("olist", orderedListSpec, StringUtf8Coder.of());
+    CombiningState<String, String, String> c1 =
+        accessor.bindCombining("comb", combiningSpec, StringUtf8Coder.of(), new ConcatCombineFn());
+
+    v1.write("v1-a");
+    b1.add("b1-a");
+    s1.add("s1-a");
+    m1.put("mk1", "mv1");
+    mm1.put("mmk1", "mmv1");
+    ol1.add(TimestampedValue.of("ol1-a", Instant.ofEpochMilli(10)));
+    c1.add("c1-a");
+
+    // Second element with fresh byte[] and fresh IntervalWindow equal to (k1, w1)
+    currentKey.set(utf8("key-1"));
+    currentWindow.set(intervalWindow(0, 1000));
+
+    ValueState<String> v1Copy = accessor.bindValue("val", valueSpec, StringUtf8Coder.of());
+    BagState<String> b1Copy = accessor.bindBag("bag", bagSpec, StringUtf8Coder.of());
+    SetState<String> s1Copy = accessor.bindSet("set", setSpec, StringUtf8Coder.of());
+    MapState<String, String> m1Copy =
+        accessor.bindMap("map", mapSpec, StringUtf8Coder.of(), StringUtf8Coder.of());
+    MultimapState<String, String> mm1Copy =
+        accessor.bindMultimap("mmap", multimapSpec, StringUtf8Coder.of(), StringUtf8Coder.of());
+    OrderedListState<String> ol1Copy =
+        accessor.bindOrderedList("olist", orderedListSpec, StringUtf8Coder.of());
+    CombiningState<String, String, String> c1Copy =
+        accessor.bindCombining("comb", combiningSpec, StringUtf8Coder.of(), new ConcatCombineFn());
+
+    assertSame(v1, v1Copy);
+    assertSame(b1, b1Copy);
+    assertSame(s1, s1Copy);
+    assertSame(m1, m1Copy);
+    assertSame(mm1, mm1Copy);
+    assertSame(ol1, ol1Copy);
+    assertSame(c1, c1Copy);
+
+    assertEquals("v1-a", v1Copy.read());
+    assertTrue(s1Copy.contains("s1-a").read());
+    assertEquals("mv1", m1Copy.get("mk1").read());
+    b1Copy.add("b1-b");
+    c1Copy.add("+c1-b");
+
+    // Distinct key k2 in same window w1 must be isolated
+    currentKey.set(utf8("key-2"));
+    currentWindow.set(intervalWindow(0, 1000));
+
+    ValueState<String> v2 = accessor.bindValue("val", valueSpec, StringUtf8Coder.of());
+    BagState<String> b2 = accessor.bindBag("bag", bagSpec, StringUtf8Coder.of());
+    SetState<String> s2 = accessor.bindSet("set", setSpec, StringUtf8Coder.of());
+    MapState<String, String> m2 =
+        accessor.bindMap("map", mapSpec, StringUtf8Coder.of(), StringUtf8Coder.of());
+    MultimapState<String, String> mm2 =
+        accessor.bindMultimap("mmap", multimapSpec, StringUtf8Coder.of(), StringUtf8Coder.of());
+    OrderedListState<String> ol2 =
+        accessor.bindOrderedList("olist", orderedListSpec, StringUtf8Coder.of());
+    CombiningState<String, String, String> c2 =
+        accessor.bindCombining("comb", combiningSpec, StringUtf8Coder.of(), new ConcatCombineFn());
+
+    assertNotSame(v1, v2);
+    assertNotSame(b1, b2);
+    assertNotSame(s1, s2);
+    assertNotSame(m1, m2);
+    assertNotSame(mm1, mm2);
+    assertNotSame(ol1, ol2);
+    assertNotSame(c1, c2);
+    assertNull(v2.read());
+    v2.write("v2-only");
+
+    // Same k1 bytes in distinct window w2 must be isolated
+    currentKey.set(utf8("key-1"));
+    currentWindow.set(intervalWindow(1000, 2000));
+
+    ValueState<String> v1W2 = accessor.bindValue("val", valueSpec, StringUtf8Coder.of());
+    assertNotSame(v1, v1W2);
+    assertNull(v1W2.read());
+    v1W2.write("v1-w2");
+
+    // Switching back to a fresh copy of (k1, w1) must recover the original state instances
+    currentKey.set(utf8("key-1"));
+    currentWindow.set(intervalWindow(0, 1000));
+
+    assertSame(v1, accessor.bindValue("val", valueSpec, StringUtf8Coder.of()));
+    assertSame(b1, accessor.bindBag("bag", bagSpec, StringUtf8Coder.of()));
+    assertSame(s1, accessor.bindSet("set", setSpec, StringUtf8Coder.of()));
+    assertSame(m1, accessor.bindMap("map", mapSpec, StringUtf8Coder.of(), StringUtf8Coder.of()));
+    assertSame(
+        mm1,
+        accessor.bindMultimap("mmap", multimapSpec, StringUtf8Coder.of(), StringUtf8Coder.of()));
+    assertSame(ol1, accessor.bindOrderedList("olist", orderedListSpec, StringUtf8Coder.of()));
+    assertSame(
+        c1,
+        accessor.bindCombining("comb", combiningSpec, StringUtf8Coder.of(), new ConcatCombineFn()));
+
+    accessor.finalizeState();
+
+    // Verify all mutations persisted to FakeBeamFnStateClient via a fresh accessor
+    AtomicReference<byte[]> readKey = new AtomicReference<>();
+    AtomicReference<BoundedWindow> readWindow = new AtomicReference<>();
+    FnApiStateAccessor<byte[]> reader =
+        createAccessor(
+            ByteArrayCoder.of(),
+            IntervalWindow.getCoder(),
+            fakeClient,
+            new AtomicReference<>("bundle-2"),
+            new AtomicReference<>(Collections.emptyList()),
+            Caches.noop(),
+            Caches.noop(),
+            Collections.emptyMap(),
+            readKey,
+            readWindow);
+
+    readKey.set(utf8("key-1"));
+    readWindow.set(intervalWindow(0, 1000));
+    assertEquals("v1-a", reader.bindValue("val", valueSpec, StringUtf8Coder.of()).read());
+    assertThat(
+        reader.bindBag("bag", bagSpec, StringUtf8Coder.of()).read(),
+        containsInAnyOrder("b1-a", "b1-b"));
+    ByteString encodedKey1;
+    try (ByteStringOutputStream out = new ByteStringOutputStream()) {
+      ByteArrayCoder.of().encode(utf8("key-1"), out, Coder.Context.NESTED);
+      encodedKey1 = out.toByteString();
+    }
+    ByteString encodedWindow1;
+    try (ByteStringOutputStream out = new ByteStringOutputStream()) {
+      IntervalWindow.getCoder().encode(intervalWindow(0, 1000), out);
+      encodedWindow1 = out.toByteString();
+    }
+    ByteString encodedSetElement;
+    try (ByteStringOutputStream out = new ByteStringOutputStream()) {
+      StringUtf8Coder.of().encode("s1-a", out);
+      encodedSetElement = out.toByteString();
+    }
+    StateKey expectedSetStateKey =
+        StateKey.newBuilder()
+            .setMultimapUserState(
+                StateKey.MultimapUserState.newBuilder()
+                    .setTransformId(PTRANSFORM_ID)
+                    .setUserStateId("set")
+                    .setWindow(encodedWindow1)
+                    .setKey(encodedKey1)
+                    .setMapKey(encodedSetElement))
+            .build();
+    assertTrue(fakeClient.getData().containsKey(expectedSetStateKey));
+    assertEquals(
+        "mv1",
+        reader
+            .bindMap("map", mapSpec, StringUtf8Coder.of(), StringUtf8Coder.of())
+            .get("mk1")
+            .read());
+    assertThat(
+        reader
+            .bindMultimap("mmap", multimapSpec, StringUtf8Coder.of(), StringUtf8Coder.of())
+            .get("mmk1")
+            .read(),
+        containsInAnyOrder("mmv1"));
+    assertEquals(
+        singletonList(TimestampedValue.of("ol1-a", Instant.ofEpochMilli(10))),
+        asList(
+            Iterables.toArray(
+                reader.bindOrderedList("olist", orderedListSpec, StringUtf8Coder.of()).read(),
+                TimestampedValue.class)));
+    assertEquals(
+        "c1-a+c1-b",
+        reader
+            .bindCombining("comb", combiningSpec, StringUtf8Coder.of(), new ConcatCombineFn())
+            .read());
+
+    readKey.set(utf8("key-2"));
+    readWindow.set(intervalWindow(0, 1000));
+    assertEquals("v2-only", reader.bindValue("val", valueSpec, StringUtf8Coder.of()).read());
+
+    readKey.set(utf8("key-1"));
+    readWindow.set(intervalWindow(1000, 2000));
+    assertEquals("v1-w2", reader.bindValue("val", valueSpec, StringUtf8Coder.of()).read());
+  }
+
+  @Test
   public void testConsistentWithEqualsCodersEncodeOncePerDistinctKeyAndWindow() {
     CountingCoder<String> countingKeyCoder = new CountingCoder<>(StringUtf8Coder.of());
     CountingCoder<IntervalWindow> countingWindowCoder =
@@ -647,6 +902,273 @@ public class FnApiStateAccessorTest {
     assertEquals("s2-val", reader.bindValue("s2", spec, StringUtf8Coder.of()).read());
     readKey.set(utf8("key-2"));
     assertEquals("k2-val", reader.bindValue("s1", spec, StringUtf8Coder.of()).read());
+  }
+
+  @Test
+  @SuppressWarnings({"unchecked", "rawtypes"})
+  public void testBindCombiningWithContextCachingAndSideInputAccess() throws Exception {
+    SideInputFixture<IntervalWindow> sideInput =
+        createSingletonSideInputFixture(
+            FixedWindows.of(Duration.millis(50)), IntervalWindow.getCoder());
+
+    ByteString encodedWindow1 = encodeValue(IntervalWindow.getCoder(), intervalWindow(50, 100));
+    ByteString encodedWindow2 = encodeValue(IntervalWindow.getCoder(), intervalWindow(100, 150));
+
+    FakeBeamFnStateClient fakeClient =
+        new FakeBeamFnStateClient(
+            StringUtf8Coder.of(),
+            ImmutableMap.of(
+                sideInput.stateKey(encodedWindow1), singletonList("ctx50"),
+                sideInput.stateKey(encodedWindow2), singletonList("ctx100")));
+
+    CombineFnWithContext<String, String, String> combineFnWithContext =
+        new CombineFnWithContext<String, String, String>() {
+          @Override
+          public String createAccumulator(CombineWithContext.Context c) {
+            return "";
+          }
+
+          @Override
+          public String addInput(String accumulator, String input, CombineWithContext.Context c) {
+            String prefix = c.sideInput(sideInput.view);
+            return accumulator.isEmpty() ? prefix + ":" + input : accumulator + "," + input;
+          }
+
+          @Override
+          public String mergeAccumulators(
+              Iterable<String> accumulators, CombineWithContext.Context c) {
+            return String.join(",", accumulators);
+          }
+
+          @Override
+          public String extractOutput(String accumulator, CombineWithContext.Context c) {
+            return c.sideInput(sideInput.view) + "|" + accumulator;
+          }
+        };
+
+    AtomicReference<String> currentKey = new AtomicReference<>(freshString("k1"));
+    AtomicReference<BoundedWindow> currentWindow = new AtomicReference<>(intervalWindow(50, 100));
+    FnApiStateAccessor<String> accessor =
+        createAccessor(
+            StringUtf8Coder.of(),
+            IntervalWindow.getCoder(),
+            fakeClient,
+            new AtomicReference<>("bundle-1"),
+            new AtomicReference<>(Collections.emptyList()),
+            Caches.noop(),
+            Caches.noop(),
+            ImmutableMap.of(sideInput.view.getTagInternal(), sideInput.spec),
+            currentKey,
+            currentWindow);
+
+    StateSpec<CombiningState<String, String, String>> spec =
+        StateSpecs.combining(StringUtf8Coder.of(), combineFnWithContext);
+
+    CombiningState<String, String, String> comb1 =
+        accessor.bindCombiningWithContext(
+            "combCtx", spec, StringUtf8Coder.of(), combineFnWithContext);
+    comb1.add("a");
+
+    // Fresh key/window instances for the same logical (k1, [50, 100)) must return the cached state
+    currentKey.set(freshString("k1"));
+    currentWindow.set(intervalWindow(50, 100));
+    CombiningState<String, String, String> comb1Copy =
+        accessor.bindCombiningWithContext(
+            "combCtx", spec, StringUtf8Coder.of(), combineFnWithContext);
+    assertSame(comb1, comb1Copy);
+    comb1Copy.add("b");
+    assertEquals("ctx50|ctx50:a,b", comb1Copy.read());
+
+    // Distinct window [100, 150) resolves its own CombiningState and side input window
+    currentWindow.set(intervalWindow(100, 150));
+    CombiningState<String, String, String> combW2 =
+        accessor.bindCombiningWithContext(
+            "combCtx", spec, StringUtf8Coder.of(), combineFnWithContext);
+    assertNotSame(comb1, combW2);
+    combW2.add("z");
+    assertEquals("ctx100|ctx100:z", combW2.read());
+
+    accessor.finalizeState();
+
+    // Verify accumulator was persisted for [50, 100)
+    ByteString encodedKey = encodeNested(StringUtf8Coder.of(), "k1");
+    StateKey expectedStateKey =
+        StateKey.newBuilder()
+            .setBagUserState(
+                StateKey.BagUserState.newBuilder()
+                    .setTransformId(PTRANSFORM_ID)
+                    .setUserStateId("combCtx")
+                    .setWindow(encodedWindow1)
+                    .setKey(encodedKey))
+            .build();
+    List<String> persisted = new ArrayList<>();
+    try (InputStream in = fakeClient.getData().get(expectedStateKey).newInput()) {
+      while (in.available() > 0) {
+        persisted.add(StringUtf8Coder.of().decode(in));
+      }
+    }
+    assertEquals(singletonList("ctx50:a,b"), persisted);
+  }
+
+  @Test
+  public void testFinalizeStateResetsPerBundleStateAcrossBundlesWithCacheToken() {
+    FakeBeamFnStateClient fakeClient = new FakeBeamFnStateClient(Collections.emptyMap());
+    Cache<?, ?> processWideCache = Caches.eternal();
+    AtomicReference<String> instructionId = new AtomicReference<>("bundle-1");
+    AtomicReference<List<CacheToken>> cacheTokens =
+        new AtomicReference<>(
+            singletonList(
+                CacheToken.newBuilder()
+                    .setUserState(CacheToken.UserState.getDefaultInstance())
+                    .setToken(ByteString.copyFromUtf8("token-1"))
+                    .build()));
+    AtomicReference<byte[]> currentKey = new AtomicReference<>(utf8("k1"));
+    AtomicReference<BoundedWindow> currentWindow = new AtomicReference<>(GlobalWindow.INSTANCE);
+
+    FnApiStateAccessor<byte[]> accessor =
+        createAccessor(
+            ByteArrayCoder.of(),
+            GlobalWindow.Coder.INSTANCE,
+            fakeClient,
+            instructionId,
+            cacheTokens,
+            Caches.noop(),
+            processWideCache,
+            Collections.emptyMap(),
+            currentKey,
+            currentWindow);
+
+    StateSpec<ValueState<String>> spec = StateSpecs.value(StringUtf8Coder.of());
+
+    // Bundle 1
+    ValueState<String> bundle1State = accessor.bindValue("v", spec, StringUtf8Coder.of());
+    assertNull(bundle1State.read());
+    bundle1State.write("from-bundle-1");
+    accessor.finalizeState();
+    int callsAfterBundle1 = fakeClient.getCallCount();
+
+    // Bundle 2 on the same accessor without re-invoking setKeyAndWindowContext
+    instructionId.set("bundle-2");
+    currentKey.set(utf8("k1"));
+    ValueState<String> bundle2State = accessor.bindValue("v", spec, StringUtf8Coder.of());
+    assertNotSame(bundle1State, bundle2State);
+    assertEquals("from-bundle-1", bundle2State.read());
+    // Reading from processWideCache should not issue a StateGetRequest
+    assertEquals(callsAfterBundle1, fakeClient.getCallCount());
+
+    bundle2State.write("from-bundle-2");
+    accessor.finalizeState();
+
+    // Verify Bundle 2 persisted its update (fresh accessor with new cache token forces state read)
+    cacheTokens.set(Collections.emptyList());
+    instructionId.set("bundle-3");
+    assertEquals("from-bundle-2", accessor.bindValue("v", spec, StringUtf8Coder.of()).read());
+  }
+
+  @Test
+  public void testBundleCacheFallbackUsesWeightedUserStateCacheKeys() {
+    FakeBeamFnStateClient fakeClient = new FakeBeamFnStateClient(Collections.emptyMap());
+    StateSpec<BagState<String>> bagSpec = StateSpecs.bag(StringUtf8Coder.of());
+    StateSpec<MultimapState<String, String>> multimapSpec =
+        StateSpecs.multimap(StringUtf8Coder.of(), StringUtf8Coder.of());
+    StateSpec<OrderedListState<String>> orderedListSpec =
+        StateSpecs.orderedList(StringUtf8Coder.of());
+
+    // Seed initial persisted data in an uncached bundle
+    FnApiStateAccessor<String> seeder =
+        createAccessor(
+            StringUtf8Coder.of(),
+            GlobalWindow.Coder.INSTANCE,
+            fakeClient,
+            new AtomicReference<>("bundle-0"),
+            new AtomicReference<>(Collections.emptyList()),
+            Caches.noop(),
+            Caches.noop(),
+            Collections.emptyMap(),
+            new AtomicReference<>("k1"),
+            new AtomicReference<>(GlobalWindow.INSTANCE));
+    seeder.bindBag("shared", bagSpec, StringUtf8Coder.of()).add("bag-init");
+    seeder
+        .bindMultimap("shared", multimapSpec, StringUtf8Coder.of(), StringUtf8Coder.of())
+        .put("mk", "mm-init");
+    seeder
+        .bindOrderedList("shared", orderedListSpec, StringUtf8Coder.of())
+        .add(TimestampedValue.of("ol-init", Instant.ofEpochMilli(10)));
+    seeder.finalizeState();
+
+    // Exercise real bundleCache fallback across all three UserStateCacheKeyBase subclasses
+    Caches.ClearableCache<Object, Object> bundleCache =
+        new Caches.ClearableCache<>(Caches.subCache(Caches.eternal(), "bundle-1"));
+    AtomicReference<String> keyRefA = new AtomicReference<>("k1");
+    AtomicReference<BoundedWindow> windowRefA = new AtomicReference<>(GlobalWindow.INSTANCE);
+    FnApiStateAccessor<String> accessorA =
+        createAccessor(
+            StringUtf8Coder.of(),
+            GlobalWindow.Coder.INSTANCE,
+            fakeClient,
+            new AtomicReference<>("bundle-1"),
+            new AtomicReference<>(Collections.emptyList()),
+            bundleCache,
+            Caches.noop(),
+            Collections.emptyMap(),
+            keyRefA,
+            windowRefA);
+
+    assertThat(
+        accessorA.bindBag("shared", bagSpec, StringUtf8Coder.of()).read(),
+        containsInAnyOrder("bag-init"));
+    assertThat(
+        accessorA
+            .bindMultimap("shared", multimapSpec, StringUtf8Coder.of(), StringUtf8Coder.of())
+            .get("mk")
+            .read(),
+        containsInAnyOrder("mm-init"));
+    assertEquals(
+        singletonList(TimestampedValue.of("ol-init", Instant.ofEpochMilli(10))),
+        asList(
+            Iterables.toArray(
+                accessorA.bindOrderedList("shared", orderedListSpec, StringUtf8Coder.of()).read(),
+                TimestampedValue.class)));
+
+    int callsAfterFirstRead = fakeClient.getCallCount();
+
+    // A second accessor sharing bundleCache within the same bundle should hit cached state
+    FnApiStateAccessor<String> accessorB =
+        createAccessor(
+            StringUtf8Coder.of(),
+            GlobalWindow.Coder.INSTANCE,
+            fakeClient,
+            new AtomicReference<>("bundle-1"),
+            new AtomicReference<>(Collections.emptyList()),
+            bundleCache,
+            Caches.noop(),
+            Collections.emptyMap(),
+            new AtomicReference<>("k1"),
+            new AtomicReference<>(GlobalWindow.INSTANCE));
+
+    assertThat(
+        accessorB.bindBag("shared", bagSpec, StringUtf8Coder.of()).read(),
+        containsInAnyOrder("bag-init"));
+    assertThat(
+        accessorB
+            .bindMultimap("shared", multimapSpec, StringUtf8Coder.of(), StringUtf8Coder.of())
+            .get("mk")
+            .read(),
+        containsInAnyOrder("mm-init"));
+    // BagUserState and MultimapUserState serve cached values from bundleCache without RPCs.
+    assertEquals(callsAfterFirstRead, fakeClient.getCallCount());
+    // OrderedListUserState still constructs an OrderedListUserStateCacheKey in bundleCache, even
+    // though readRange currently uses Caches.noop() internally.
+    assertEquals(
+        singletonList(TimestampedValue.of("ol-init", Instant.ofEpochMilli(10))),
+        asList(
+            Iterables.toArray(
+                accessorB.bindOrderedList("shared", orderedListSpec, StringUtf8Coder.of()).read(),
+                TimestampedValue.class)));
+
+    accessorA.finalizeState();
+    accessorB.finalizeState();
+    bundleCache.clear();
   }
 
   @Test
