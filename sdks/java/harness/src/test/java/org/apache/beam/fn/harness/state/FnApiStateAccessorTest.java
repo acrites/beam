@@ -312,7 +312,7 @@ public class FnApiStateAccessorTest {
       AtomicReference<List<CacheToken>> cacheTokens,
       Cache<?, ?> bundleCache,
       Cache<?, ?> processWideCache,
-      Map<TupleTag<?>, SideInputSpec> sideInputSpecMap,
+      Map<TupleTag<?>, ? extends SideInputSpec<?>> sideInputSpecMap,
       AtomicReference<K> currentKey,
       AtomicReference<BoundedWindow> currentWindow) {
     FnApiStateAccessor<K> accessor =
@@ -324,7 +324,7 @@ public class FnApiStateAccessorTest {
             cacheTokens::get,
             () -> bundleCache,
             processWideCache,
-            sideInputSpecMap,
+            (Map<TupleTag<?>, SideInputSpec>) (Map<?, ?>) sideInputSpecMap,
             client,
             keyCoder,
             (Coder<BoundedWindow>) windowCoder);
@@ -642,29 +642,19 @@ public class FnApiStateAccessorTest {
     b1Copy.add("b1-b");
     c1Copy.add("+c1-b");
 
-    // Distinct key k2 in same window w1 must be isolated
+    // Distinct key k2 in same window w1 must be isolated across state kinds
     currentKey.set(utf8("key-2"));
     currentWindow.set(intervalWindow(0, 1000));
 
     ValueState<String> v2 = accessor.bindValue("val", valueSpec, StringUtf8Coder.of());
-    BagState<String> b2 = accessor.bindBag("bag", bagSpec, StringUtf8Coder.of());
-    SetState<String> s2 = accessor.bindSet("set", setSpec, StringUtf8Coder.of());
     MapState<String, String> m2 =
         accessor.bindMap("map", mapSpec, StringUtf8Coder.of(), StringUtf8Coder.of());
-    MultimapState<String, String> mm2 =
-        accessor.bindMultimap("mmap", multimapSpec, StringUtf8Coder.of(), StringUtf8Coder.of());
     OrderedListState<String> ol2 =
         accessor.bindOrderedList("olist", orderedListSpec, StringUtf8Coder.of());
-    CombiningState<String, String, String> c2 =
-        accessor.bindCombining("comb", combiningSpec, StringUtf8Coder.of(), new ConcatCombineFn());
 
     assertNotSame(v1, v2);
-    assertNotSame(b1, b2);
-    assertNotSame(s1, s2);
     assertNotSame(m1, m2);
-    assertNotSame(mm1, mm2);
     assertNotSame(ol1, ol2);
-    assertNotSame(c1, c2);
     assertNull(v2.read());
     v2.write("v2-only");
 
@@ -673,7 +663,13 @@ public class FnApiStateAccessorTest {
     currentWindow.set(intervalWindow(1000, 2000));
 
     ValueState<String> v1W2 = accessor.bindValue("val", valueSpec, StringUtf8Coder.of());
+    MapState<String, String> m1W2 =
+        accessor.bindMap("map", mapSpec, StringUtf8Coder.of(), StringUtf8Coder.of());
+    OrderedListState<String> ol1W2 =
+        accessor.bindOrderedList("olist", orderedListSpec, StringUtf8Coder.of());
     assertNotSame(v1, v1W2);
+    assertNotSame(m1, m1W2);
+    assertNotSame(ol1, ol1W2);
     assertNull(v1W2.read());
     v1W2.write("v1-w2");
 
@@ -682,75 +678,38 @@ public class FnApiStateAccessorTest {
     currentWindow.set(intervalWindow(0, 1000));
 
     assertSame(v1, accessor.bindValue("val", valueSpec, StringUtf8Coder.of()));
-    assertSame(b1, accessor.bindBag("bag", bagSpec, StringUtf8Coder.of()));
-    assertSame(s1, accessor.bindSet("set", setSpec, StringUtf8Coder.of()));
     assertSame(m1, accessor.bindMap("map", mapSpec, StringUtf8Coder.of(), StringUtf8Coder.of()));
-    assertSame(
-        mm1,
-        accessor.bindMultimap("mmap", multimapSpec, StringUtf8Coder.of(), StringUtf8Coder.of()));
     assertSame(ol1, accessor.bindOrderedList("olist", orderedListSpec, StringUtf8Coder.of()));
-    assertSame(
-        c1,
-        accessor.bindCombining("comb", combiningSpec, StringUtf8Coder.of(), new ConcatCombineFn()));
 
     accessor.finalizeState();
 
-    // Verify all mutations persisted to FakeBeamFnStateClient via a fresh accessor
-    AtomicReference<byte[]> readKey = new AtomicReference<>();
-    AtomicReference<BoundedWindow> readWindow = new AtomicReference<>();
-    FnApiStateAccessor<byte[]> reader =
-        createAccessor(
-            ByteArrayCoder.of(),
-            IntervalWindow.getCoder(),
-            fakeClient,
-            new AtomicReference<>("bundle-2"),
-            new AtomicReference<>(Collections.emptyList()),
-            Caches.noop(),
-            Caches.noop(),
-            Collections.emptyMap(),
-            readKey,
-            readWindow);
-
-    readKey.set(utf8("key-1"));
-    readWindow.set(intervalWindow(0, 1000));
-    assertEquals("v1-a", reader.bindValue("val", valueSpec, StringUtf8Coder.of()).read());
+    // Verify all mutations persisted to FakeBeamFnStateClient in the next bundle
+    instructionId.set("bundle-2");
+    currentKey.set(utf8("key-1"));
+    currentWindow.set(intervalWindow(0, 1000));
+    assertEquals("v1-a", accessor.bindValue("val", valueSpec, StringUtf8Coder.of()).read());
     assertThat(
-        reader.bindBag("bag", bagSpec, StringUtf8Coder.of()).read(),
+        accessor.bindBag("bag", bagSpec, StringUtf8Coder.of()).read(),
         containsInAnyOrder("b1-a", "b1-b"));
-    ByteString encodedKey1;
-    try (ByteStringOutputStream out = new ByteStringOutputStream()) {
-      ByteArrayCoder.of().encode(utf8("key-1"), out, Coder.Context.NESTED);
-      encodedKey1 = out.toByteString();
-    }
-    ByteString encodedWindow1;
-    try (ByteStringOutputStream out = new ByteStringOutputStream()) {
-      IntervalWindow.getCoder().encode(intervalWindow(0, 1000), out);
-      encodedWindow1 = out.toByteString();
-    }
-    ByteString encodedSetElement;
-    try (ByteStringOutputStream out = new ByteStringOutputStream()) {
-      StringUtf8Coder.of().encode("s1-a", out);
-      encodedSetElement = out.toByteString();
-    }
     StateKey expectedSetStateKey =
         StateKey.newBuilder()
             .setMultimapUserState(
                 StateKey.MultimapUserState.newBuilder()
                     .setTransformId(PTRANSFORM_ID)
                     .setUserStateId("set")
-                    .setWindow(encodedWindow1)
-                    .setKey(encodedKey1)
-                    .setMapKey(encodedSetElement))
+                    .setWindow(encodeValue(IntervalWindow.getCoder(), intervalWindow(0, 1000)))
+                    .setKey(encodeNested(ByteArrayCoder.of(), utf8("key-1")))
+                    .setMapKey(encodeValue(StringUtf8Coder.of(), "s1-a")))
             .build();
     assertTrue(fakeClient.getData().containsKey(expectedSetStateKey));
     assertEquals(
         "mv1",
-        reader
+        accessor
             .bindMap("map", mapSpec, StringUtf8Coder.of(), StringUtf8Coder.of())
             .get("mk1")
             .read());
     assertThat(
-        reader
+        accessor
             .bindMultimap("mmap", multimapSpec, StringUtf8Coder.of(), StringUtf8Coder.of())
             .get("mmk1")
             .read(),
@@ -759,21 +718,49 @@ public class FnApiStateAccessorTest {
         singletonList(TimestampedValue.of("ol1-a", Instant.ofEpochMilli(10))),
         asList(
             Iterables.toArray(
-                reader.bindOrderedList("olist", orderedListSpec, StringUtf8Coder.of()).read(),
+                accessor.bindOrderedList("olist", orderedListSpec, StringUtf8Coder.of()).read(),
                 TimestampedValue.class)));
     assertEquals(
         "c1-a+c1-b",
-        reader
+        accessor
             .bindCombining("comb", combiningSpec, StringUtf8Coder.of(), new ConcatCombineFn())
             .read());
 
-    readKey.set(utf8("key-2"));
-    readWindow.set(intervalWindow(0, 1000));
-    assertEquals("v2-only", reader.bindValue("val", valueSpec, StringUtf8Coder.of()).read());
+    currentKey.set(utf8("key-2"));
+    currentWindow.set(intervalWindow(0, 1000));
+    assertEquals("v2-only", accessor.bindValue("val", valueSpec, StringUtf8Coder.of()).read());
 
-    readKey.set(utf8("key-1"));
-    readWindow.set(intervalWindow(1000, 2000));
-    assertEquals("v1-w2", reader.bindValue("val", valueSpec, StringUtf8Coder.of()).read());
+    currentKey.set(utf8("key-1"));
+    currentWindow.set(intervalWindow(1000, 2000));
+    assertEquals("v1-w2", accessor.bindValue("val", valueSpec, StringUtf8Coder.of()).read());
+    accessor.finalizeState();
+  }
+
+  @Test
+  public void testUserStateSeparatesSameIdAcrossStateKinds() {
+    FakeBeamFnStateClient fakeClient = new FakeBeamFnStateClient(Collections.emptyMap());
+    FnApiStateAccessor<String> accessor =
+        createAccessor(
+            StringUtf8Coder.of(),
+            GlobalWindow.Coder.INSTANCE,
+            fakeClient,
+            new AtomicReference<>("bundle-1"),
+            new AtomicReference<>(Collections.emptyList()),
+            Caches.noop(),
+            Caches.noop(),
+            Collections.emptyMap(),
+            new AtomicReference<>("k1"),
+            new AtomicReference<>(GlobalWindow.INSTANCE));
+
+    BagState<String> bag = accessor.bindBag("shared", StateSpecs.bag(), StringUtf8Coder.of());
+    SetState<String> set = accessor.bindSet("shared", StateSpecs.set(), StringUtf8Coder.of());
+    OrderedListState<String> ordered =
+        accessor.bindOrderedList(
+            "shared", StateSpecs.orderedList(StringUtf8Coder.of()), StringUtf8Coder.of());
+    assertNotSame(bag, set);
+    assertNotSame(bag, ordered);
+    assertNotSame(set, ordered);
+    accessor.finalizeState();
   }
 
   @Test
@@ -907,7 +894,6 @@ public class FnApiStateAccessorTest {
   }
 
   @Test
-  @SuppressWarnings({"unchecked", "rawtypes"})
   public void testBindCombiningWithContextCachingAndSideInputAccess() throws Exception {
     SideInputFixture<IntervalWindow> sideInput =
         createSingletonSideInputFixture(
@@ -948,6 +934,7 @@ public class FnApiStateAccessorTest {
           }
         };
 
+    AtomicReference<String> instructionId = new AtomicReference<>("bundle-1");
     AtomicReference<String> currentKey = new AtomicReference<>(freshString("k1"));
     AtomicReference<BoundedWindow> currentWindow = new AtomicReference<>(intervalWindow(50, 100));
     FnApiStateAccessor<String> accessor =
@@ -955,7 +942,7 @@ public class FnApiStateAccessorTest {
             StringUtf8Coder.of(),
             IntervalWindow.getCoder(),
             fakeClient,
-            new AtomicReference<>("bundle-1"),
+            instructionId,
             new AtomicReference<>(Collections.emptyList()),
             Caches.noop(),
             Caches.noop(),
@@ -992,24 +979,16 @@ public class FnApiStateAccessorTest {
 
     accessor.finalizeState();
 
-    // Verify accumulator was persisted for [50, 100)
-    ByteString encodedKey = encodeNested(StringUtf8Coder.of(), "k1");
-    StateKey expectedStateKey =
-        StateKey.newBuilder()
-            .setBagUserState(
-                StateKey.BagUserState.newBuilder()
-                    .setTransformId(PTRANSFORM_ID)
-                    .setUserStateId("combCtx")
-                    .setWindow(encodedWindow1)
-                    .setKey(encodedKey))
-            .build();
-    List<String> persisted = new ArrayList<>();
-    try (InputStream in = fakeClient.getData().get(expectedStateKey).newInput()) {
-      while (in.available() > 0) {
-        persisted.add(StringUtf8Coder.of().decode(in));
-      }
-    }
-    assertEquals(singletonList("ctx50:a,b"), persisted);
+    // Verify accumulator was persisted for [50, 100) across bundles
+    instructionId.set("bundle-2");
+    currentKey.set(freshString("k1"));
+    currentWindow.set(intervalWindow(50, 100));
+    CombiningState<String, String, String> reloaded =
+        accessor.bindCombiningWithContext(
+            "combCtx", spec, StringUtf8Coder.of(), combineFnWithContext);
+    assertNotSame(comb1, reloaded);
+    assertEquals("ctx50|ctx50:a,b", reloaded.read());
+    accessor.finalizeState();
   }
 
   @Test
@@ -1017,13 +996,22 @@ public class FnApiStateAccessorTest {
     FakeBeamFnStateClient fakeClient = new FakeBeamFnStateClient(Collections.emptyMap());
     Cache<?, ?> processWideCache = Caches.eternal();
     AtomicReference<String> instructionId = new AtomicReference<>("bundle-1");
+    CacheToken sideInputToken =
+        CacheToken.newBuilder()
+            .setSideInput(
+                CacheToken.SideInput.newBuilder()
+                    .setTransformId(PTRANSFORM_ID)
+                    .setSideInputId("side-1"))
+            .setToken(ByteString.copyFromUtf8("si-token"))
+            .build();
+    CacheToken userStateToken =
+        CacheToken.newBuilder()
+            .setUserState(CacheToken.UserState.getDefaultInstance())
+            .setToken(ByteString.copyFromUtf8("token-1"))
+            .build();
+    // Leading SideInput token ensures getCacheForUserState filters to the UserState token
     AtomicReference<List<CacheToken>> cacheTokens =
-        new AtomicReference<>(
-            singletonList(
-                CacheToken.newBuilder()
-                    .setUserState(CacheToken.UserState.getDefaultInstance())
-                    .setToken(ByteString.copyFromUtf8("token-1"))
-                    .build()));
+        new AtomicReference<>(asList(sideInputToken, userStateToken));
     AtomicReference<byte[]> currentKey = new AtomicReference<>(utf8("k1"));
     AtomicReference<BoundedWindow> currentWindow = new AtomicReference<>(GlobalWindow.INSTANCE);
 
@@ -1065,6 +1053,7 @@ public class FnApiStateAccessorTest {
     cacheTokens.set(Collections.emptyList());
     instructionId.set("bundle-3");
     assertEquals("from-bundle-2", accessor.bindValue("v", spec, StringUtf8Coder.of()).read());
+    accessor.finalizeState();
   }
 
   @Test

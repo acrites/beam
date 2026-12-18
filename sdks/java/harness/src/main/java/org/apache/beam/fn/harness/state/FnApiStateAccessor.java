@@ -1301,7 +1301,7 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
 
     static int computeHash(
         StateKey.TypeCase stateType, String stateId, ByteString window, ByteString key) {
-      int result = stateType.hashCode();
+      int result = stateType.ordinal();
       result = 31 * result + stateId.hashCode();
       result = 31 * result + window.hashCode();
       result = 31 * result + key.hashCode();
